@@ -96,16 +96,29 @@ internal fun ErrorDetailsSheet(
     onDismiss: () -> Unit,
 ) {
     val clipboard = androidx.compose.ui.platform.LocalClipboard.current
+    val snackbars = LocalAppSnackbars.current
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
     
     AppBottomSheet(onDismissRequest = onDismiss, sheetState = rememberSturdySheetState()) {
         Column(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
-            // The download's name under the title, so it's clear which one failed.
+            val errorTs = item.erroredAt ?: item.dateAdded
+            val config = androidx.compose.ui.platform.LocalConfiguration.current
+            val is24Hour = android.text.format.DateFormat.is24HourFormat(context)
+            val nowDay = currentCalendarDayKey()
+            val errorSubtitle = remember(item.title, errorTs, nowDay, config, is24Hour) {
+                val formatted = if (errorTs > 0L) formatErroredTimestamp(context, errorTs) else null
+                when {
+                    item.title.isNotBlank() && formatted != null -> "${item.title} · $formatted"
+                    formatted != null -> formatted
+                    else -> item.title
+                }
+            }
+            // The download's name and timestamp under the title, so it's clear which one failed and when.
             SheetHeader(
                 icon = Icons.Outlined.Warning,
                 title = stringResource(R.string.error_details),
-                subtitle = item.title,
+                subtitle = errorSubtitle,
                 tileColor = MaterialTheme.colorScheme.errorContainer,
                 iconTint = MaterialTheme.colorScheme.onErrorContainer,
                 modifier = Modifier.padding(top = 8.dp),
@@ -150,10 +163,13 @@ internal fun ErrorDetailsSheet(
                             val text = engineErrors.takeIf { it.isNotEmpty() }
                                 ?.joinToString("\n\n") { (engine, message) -> "$engine: $message" }
                                 ?: item.errorMessage.orEmpty()
-                            val clipData = android.content.ClipData.newPlainText(context.getString(R.string.error_message), text)
-                            clipboard.setClipEntry(androidx.compose.ui.platform.ClipEntry(clipData))
-                            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                                android.widget.Toast.makeText(context, context.getString(R.string.error_copied), android.widget.Toast.LENGTH_SHORT).show()
+                            val copied = runCatching {
+                                val clipData = android.content.ClipData.newPlainText(context.getString(R.string.error_message), text)
+                                clipboard.setClipEntry(androidx.compose.ui.platform.ClipEntry(clipData))
+                            }.isSuccess
+                            if (copied) {
+                                val msg = context.getString(R.string.error_copied)
+                                snackbars.showEvent("error_copied") { snackbars.show(msg) }
                             }
                         }
                     },
@@ -213,10 +229,11 @@ internal fun scheduleTexts(context: android.content.Context): Pair<String, Strin
     val start = com.comfort.app.data.GalleryDlPreferences.getScheduleStartMinutes(context)
     val end = com.comfort.app.data.GalleryDlPreferences.getScheduleEndMinutes(context)
     val window = context.getString(R.string.downloads_run_x_x, clock(start), clock(end))
-    val delay = com.comfort.app.data.DownloadDispatcher.scheduleDelayMillis(context)
-    if (delay <= 0) return context.getString(R.string.starting_soon_the_window_is_open) to window
-    val startsAt = timeFormat.format(Date(System.currentTimeMillis() + delay))
-    return context.getString(R.string.starts_at_x_in_x, startsAt, inText(context, delay)) to window
+    val now = System.currentTimeMillis()
+    val openAt = com.comfort.app.data.DownloadDispatcher.nextWindowOpenMillis(context, now)
+        ?: return context.getString(R.string.starting_soon_the_window_is_open) to window
+    val startsAt = timeFormat.format(Date(openAt))
+    return context.getString(R.string.starts_at_x_in_x, startsAt, inText(context, (openAt - now).coerceAtLeast(1L))) to window
 }
 
 /** "3 h 20 min" until something [delayMillis] away, rounded up to the minute. */
@@ -249,7 +266,7 @@ internal fun scheduleParts(context: android.content.Context, scheduledAt: Long?,
         at = scheduledAt
         reason = context.getString(if (randomStart) R.string.random_time_in_the_window else R.string.your_start_time)
     } else {
-        at = now + com.comfort.app.data.DownloadDispatcher.scheduleDelayMillis(context).coerceAtLeast(0)
+        at = com.comfort.app.data.DownloadDispatcher.nextWindowOpenMillis(context, now) ?: now
         reason = scheduleTexts(context).second
     }
     if (at <= now) return ScheduleParts(null, null, null, reason)

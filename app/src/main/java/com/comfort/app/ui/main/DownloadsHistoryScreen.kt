@@ -68,6 +68,8 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.layout.layout
@@ -804,7 +806,9 @@ fun DownloadsHistoryScreen(
         // makes it move as one component with the content scrolling beneath it. In selection mode
         // it's skipped entirely (TopAppBar takes over up top instead, see the bottom of this
         // function) rather than kept as a list item nobody can see space for correctly.
-        val fullHeaderContent = @Composable {
+        var hasNudgedToolbar by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+        var toolbarScrollPx by remember { mutableIntStateOf(0) }
+        val renderHeader: @Composable (Boolean) -> Unit = { isPinchOverlay ->
             // Selecting: the header shrinks to the selection bar's height and fades, over 300 ms,
             // the cards gliding up after it (taken out at once, they jumped; kept full size, a gap
             // was left under the bar). Back the same way. Hidden, it takes no touches.
@@ -820,7 +824,7 @@ fun DownloadsHistoryScreen(
                     .layout { measurable, constraints ->
                         val placeable = measurable.measure(constraints)
                         val h = (placeable.height + (barPx - placeable.height) * collapse).toInt().coerceAtLeast(0)
-                        if (collapse == 0f && placeable.height > 0) {
+                        if (!isPinchOverlay && collapse == 0f && placeable.height > 0) {
                             measuredHeaderHeightPx = placeable.height.toFloat()
                         }
                         layout(placeable.width, h) { placeable.place(0, 0) }
@@ -886,10 +890,14 @@ fun DownloadsHistoryScreen(
                     privateCount = privateCount,
                     onTogglePrivateOnly = { setPrivateOnly(!privateOnly) },
                     hideTitleRow = { compactBarMounted && nearTopTransformActive && compactBarReveal.fraction >= 0.99f },
+                    hasNudgedToolbar = if (isPinchOverlay) true else hasNudgedToolbar,
+                    onToolbarNudged = { if (!isPinchOverlay) hasNudgedToolbar = true },
+                    initialToolbarScroll = toolbarScrollPx,
+                    onToolbarScrollChanged = { if (!isPinchOverlay) toolbarScrollPx = it },
                     // Its bottom (under the chips), for the filter switch's fade (filterReveal) to
                     // start under it: what's below, the Audio filter's Play all row included,
                     // belongs to the filter and fades in with it.
-                    modifier = Modifier.onGloballyPositioned { headerBottomInRoot = it.boundsInRoot().bottom },
+                    modifier = if (isPinchOverlay) Modifier else Modifier.onGloballyPositioned { headerBottomInRoot = it.boundsInRoot().bottom },
                 )
                 // Restored downloads saved by another install: closed to this app until allowed.
                 MediaAccessCard(historyItems)
@@ -920,6 +928,7 @@ fun DownloadsHistoryScreen(
                 }
             }
         }
+        val fullHeaderContent: @Composable () -> Unit = { renderHeader(false) }
         // Where the selection bar ends, for the drag-select's top zone; the list itself keeps its
         // padding (the bar covers the hidden header, or the cards scrolled under it).
         val selectionBarInset = with(LocalDensity.current) {
@@ -1003,13 +1012,14 @@ fun DownloadsHistoryScreen(
             // of making them huge (one wide picture used to fill a whole tablet screen).
             val gridWidth = maxWidth.value
             val sizeRef = minOf(gridWidth, GRID_SIZE_REF_DP)
-            val (targetFraction, minTileFraction, maxHeightFraction) = LIBRARY_GRID_SIZES[gridSize.coerceIn(0, LIBRARY_GRID_SIZES.lastIndex)]
             val aspects = remember(visibleItems, shapes) { visibleItems.map { shapes[it.id]?.aspect ?: 1f } }
-            val cells = remember(aspects, gridWidth, gridSize) {
-                justifiedCells(
+            fun cellsForSize(sizeIdx: Int): List<JustifiedCell> {
+                val (targetFraction, minTileFraction, maxHeightFraction) = LIBRARY_GRID_SIZES[sizeIdx.coerceIn(0, LIBRARY_GRID_SIZES.lastIndex)]
+                val baseMaxPerRow = if (sizeIdx == 0) 5 else 4
+                return justifiedCells(
                     aspects = aspects,
                     width = gridWidth,
-                    maxPerRow = maxOf(4, (4 * gridWidth / GRID_SIZE_REF_DP).toInt()),
+                    maxPerRow = maxOf(baseMaxPerRow, (baseMaxPerRow * gridWidth / GRID_SIZE_REF_DP).toInt()),
                     targetHeight = sizeRef * targetFraction,
                     gap = GRID_GAP_DP,
                     // Portraits cropped only down to 0.6 wide-to-tall: a row of three is taller (bigger
@@ -1023,6 +1033,7 @@ fun DownloadsHistoryScreen(
                     maxHeight = sizeRef * maxHeightFraction,
                 )
             }
+            val cells = remember(aspects, gridWidth, gridSize) { cellsForSize(gridSize) }
             val gridGapPx = remember(density) { with(density) { GRID_GAP_DP.dp.roundToPx() } }
             val gridGeometry = remember(cells, gridGapPx, density) { computeGridGeometry(cells, gridGapPx, density) }
             SideEffect {
@@ -1078,52 +1089,178 @@ fun DownloadsHistoryScreen(
                     if (com.comfort.app.ui.viewer.ViewerOrigin.locator === locate) com.comfort.app.ui.viewer.ViewerOrigin.locator = null
                 }
             }
-            val gridPinchAnim = remember { androidx.compose.animation.core.Animatable(1f) }
-            var livePinchScale by remember { mutableFloatStateOf(1f) }
-            var gridPinchActive by remember { mutableStateOf(false) }
-            var gridPinchPivotY by remember { mutableFloatStateOf(0.5f) }
+            // Samsung Gallery-style continuous two-layer cross-morph pinch zoom:
+            // Both Layer A (current grid) and Layer B (next density) anchor at top-left right below
+            // the Library header (TransformOrigin(0f, headerBottomFraction)) and are clipped below
+            // the header, while an unscaled stationary header renders cleanly on top so it never
+            // moves, scales, clips, or gets overlapped by scaling tiles.
+            val pinchAnim = remember { androidx.compose.animation.core.Animatable(0f) }
+            var livePinchProgress by remember { mutableFloatStateOf(0f) }
+            var pinchActive by remember { mutableStateOf(false) }
+            var pinchSettling by remember { mutableStateOf(false) }
             var headerTopInGrid by remember { mutableFloatStateOf(0f) }
-            var gridZooming by remember { mutableStateOf(false) }
-            var gridZoomResetJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-            var gridPinchAnimJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+            var headerHeightPx by remember { mutableIntStateOf(0) }
+            var frozenHeaderTop by remember { mutableFloatStateOf(0f) }
+            var frozenHeaderBottom by remember { mutableFloatStateOf(0f) }
+            var pinchSettleJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
             val latestGridSize by rememberUpdatedState(gridSize)
-            // Keep thumbnail decode target sizes stable while the zoom spring is running so Coil
-            // never re-decodes every visible tile mid-animation; refresh once settled.
-            var settledThumbCells by remember { mutableStateOf(cells) }
-            LaunchedEffect(cells, gridZooming) {
-                if (!gridZooming) settledThumbCells = cells
-            }
-            fun animateGridScaleToOne(from: Float, stiffness: Float) {
-                gridPinchActive = false
-                gridPinchAnimJob?.cancel()
-                gridPinchAnimJob = scrollTopScope.launch {
-                    gridPinchAnim.snapTo(from)
-                    gridPinchAnim.animateTo(
-                        1f,
-                        androidx.compose.animation.core.spring(
-                            dampingRatio = androidx.compose.animation.core.Spring.DampingRatioNoBouncy,
-                            stiffness = stiffness,
-                        ),
-                    )
+
+            fun currentPinchProgress(): Float = if (pinchActive) livePinchProgress else pinchAnim.value
+            val isPinchMorphing = !reducedMotion && (pinchActive || pinchSettling)
+            val morphTargetSize: Int? = if (!isPinchMorphing) {
+                null
+            } else {
+                val p = currentPinchProgress()
+                val dir = when {
+                    p > 0.005f -> +1
+                    p < -0.005f -> -1
+                    else -> 0
+                }
+                if (dir == 0) null else {
+                    val next = (gridSize + dir).coerceIn(0, LIBRARY_GRID_SIZES.lastIndex)
+                    if (next != gridSize) next else null
                 }
             }
+            // Exact visual ratio between adjacent LIBRARY_GRID_SIZES levels (~1.54x) so Layer A
+            // tiles match Layer B tile scale cleanly as they cross-fade.
+            fun stepVisualRatio(fromIdx: Int, toIdx: Int): Float {
+                val fromFrac = LIBRARY_GRID_SIZES[fromIdx.coerceIn(0, LIBRARY_GRID_SIZES.lastIndex)].first
+                val toFrac = LIBRARY_GRID_SIZES[toIdx.coerceIn(0, LIBRARY_GRID_SIZES.lastIndex)].first
+                val raw = if (toFrac >= fromFrac) (toFrac / fromFrac) else (fromFrac / toFrac)
+                return raw.coerceIn(1.25f, 1.65f)
+            }
+            val ghostCells = remember(aspects, gridWidth, morphTargetSize) {
+                morphTargetSize?.let { cellsForSize(it) }
+            }
+            // Start Layer B at Layer A's exact scroll position on frame 0 (no 1-frame scroll jump).
+            val ghostGridState = remember(morphTargetSize) {
+                androidx.compose.foundation.lazy.grid.LazyGridState(
+                    firstVisibleItemIndex = gridState.firstVisibleItemIndex,
+                    firstVisibleItemScrollOffset = gridState.firstVisibleItemScrollOffset,
+                )
+            }
+            // Keep thumbnail decode sizes stable while pinching/settling so both layers hit Coil's
+            // RAM cache immediately with zero blank flashes.
+            var settledThumbCells by remember { mutableStateOf(cells) }
+            LaunchedEffect(cells, pinchActive, pinchSettling) {
+                if (!pinchActive && !pinchSettling) settledThumbCells = cells
+            }
+
+            // Layer B (behind Layer A): ultra-lightweight target grid density revealed as Layer A's
+            // tiles fade out during an active pinch cross-morph. Clipped strictly below the Library
+            // header and anchored at top-left right under the header (matching Samsung Gallery).
+            if (morphTargetSize != null && ghostCells != null) {
+                val ratio = stepVisualRatio(gridSize, morphTargetSize)
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(JUSTIFIED_COLUMNS),
+                    state = ghostGridState,
+                    contentPadding = PaddingValues(top = topPaddingWhileSelecting, bottom = navBarClearance()),
+                    horizontalArrangement = Arrangement.spacedBy(GRID_GAP_DP.dp),
+                    verticalArrangement = Arrangement.spacedBy(GRID_GAP_DP.dp),
+                    userScrollEnabled = false,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .drawWithContent {
+                            clipRect(top = frozenHeaderBottom) {
+                                this@drawWithContent.drawContent()
+                            }
+                        }
+                        .graphicsLayer {
+                            val p = currentPinchProgress()
+                            val t = kotlin.math.abs(p).coerceIn(0f, 1f)
+                            val eased = t * t * (3f - 2f * t)
+                            val s = if (p > 0f) {
+                                (1f / ratio) + (1f - 1f / ratio) * t
+                            } else {
+                                ratio - (ratio - 1f) * t
+                            }
+                            val gridH = (gridBounds?.height ?: size.height).coerceAtLeast(1f)
+                            val pivotY = (frozenHeaderBottom / gridH).coerceIn(0f, 0.85f)
+                            scaleX = s
+                            scaleY = s
+                            alpha = (0.25f + 0.75f * eased).coerceIn(0f, 1f)
+                            transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0f, pivotY)
+                        },
+                ) {
+                    item(key = "ghost_header_spacer", span = { GridItemSpan(maxLineSpan) }) {
+                        Spacer(Modifier.height(with(density) { headerHeightPx.toDp() }))
+                    }
+                    gridItemsIndexed(
+                        visibleItems,
+                        key = { _, item -> item.id },
+                        contentType = { _, _ -> "ghost_tile" },
+                        span = { index, _ -> GridItemSpan(ghostCells.getOrNull(index)?.span ?: JUSTIFIED_COLUMNS / 3) },
+                    ) { index, item ->
+                        val cell = ghostCells.getOrNull(index)
+                        val cellHeightDp = cell?.height ?: (gridWidth / 3)
+                        val thumbCell = settledThumbCells.getOrNull(index) ?: cell
+                        val (thumbW, thumbH) = gridThumbnailSizePx(
+                            gridWidthDp = gridWidth,
+                            span = thumbCell?.span ?: (JUSTIFIED_COLUMNS / 3),
+                            heightDp = thumbCell?.height ?: cellHeightDp,
+                            density = density,
+                        )
+                        val hasThumb = !item.thumbnailPath.isNullOrBlank() && item.status != DownloadStatus.DELETED
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(cellHeightDp.dp)
+                                .background(MaterialTheme.colorScheme.surfaceContainer),
+                        ) {
+                            if (hasThumb) {
+                                LibraryThumbnail(
+                                    item = item,
+                                    modifier = Modifier.fillMaxSize(),
+                                    requestWidthPx = thumbW,
+                                    requestHeightPx = thumbH,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             LazyVerticalGrid(
                 columns = GridCells.Fixed(JUSTIFIED_COLUMNS),
                 state = gridState,
                 contentPadding = PaddingValues(top = topPaddingWhileSelecting, bottom = navBarClearance()),
                 horizontalArrangement = Arrangement.spacedBy(GRID_GAP_DP.dp),
                 verticalArrangement = Arrangement.spacedBy(GRID_GAP_DP.dp),
-                // Pinch out for bigger tiles, in for smaller — one step per pinch, remembered.
+                // Pinch out for bigger tiles, in for smaller — continuous cross-morph, remembered.
                 // While a drag selects, the grid doesn't scroll by the finger (DragSelect.kt).
-                userScrollEnabled = !dragSelect.active,
+                userScrollEnabled = !dragSelect.active && !pinchActive,
                 modifier = Modifier
                     .fillMaxSize()
+                    .drawWithContent {
+                        if (isPinchMorphing && frozenHeaderBottom > 0f) {
+                            clipRect(top = frozenHeaderBottom) {
+                                this@drawWithContent.drawContent()
+                            }
+                        } else {
+                            this@drawWithContent.drawContent()
+                        }
+                    }
                     .graphicsLayer {
-                        val s = if (gridPinchActive) livePinchScale else gridPinchAnim.value
-                        if (s != 1f) {
+                        val p = currentPinchProgress()
+                        if (p != 0f) {
+                            val t = kotlin.math.abs(p).coerceIn(0f, 1f)
+                            val targetIdx = morphTargetSize
+                            val s = if (targetIdx != null) {
+                                val ratio = stepVisualRatio(gridSize, targetIdx)
+                                if (p > 0f) {
+                                    1f + (ratio - 1f) * t
+                                } else {
+                                    1f - (1f - 1f / ratio) * t
+                                }
+                            } else {
+                                // At min/max boundary: subtle damped bounce.
+                                1f + p * 0.35f
+                            }
+                            val gridH = (gridBounds?.height ?: size.height).coerceAtLeast(1f)
+                            val pivotY = (frozenHeaderBottom / gridH).coerceIn(0f, 0.85f)
                             scaleX = s
                             scaleY = s
-                            transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, gridPinchPivotY)
+                            transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0f, pivotY)
                         }
                     }
                     .onGloballyPositioned { gridBounds = it.boundsInRoot() }
@@ -1148,73 +1285,97 @@ fun DownloadsHistoryScreen(
                     topInset = selectionBarInset,
                     bottomInset = navBarClearance(),
                 ).pinchSteps(
+                    enabled = { !dragSelect.active && !selectionMode },
                     canStep = { step ->
                         (latestGridSize + step).coerceIn(0, LIBRARY_GRID_SIZES.lastIndex) != latestGridSize
                     },
-                    onPreviewScale = { preview, pivotY ->
+                    onProgress = { progress, _ ->
                         if (!reducedMotion) {
-                            gridPinchAnimJob?.cancel()
-                            gridPinchPivotY = pivotY
-                            livePinchScale = preview
-                            gridPinchActive = true
+                            if (!pinchActive && !pinchSettling) {
+                                val headerVisible = gridState.firstVisibleItemIndex == 0 && headerHeightPx > 0
+                                frozenHeaderTop = if (headerVisible) headerTopInGrid else -headerHeightPx.toFloat()
+                                frozenHeaderBottom = if (headerVisible) (headerTopInGrid + headerHeightPx).coerceAtLeast(0f) else 0f
+                            }
+                            pinchSettleJob?.cancel()
+                            pinchSettling = false
+                            livePinchProgress = progress
+                            pinchActive = true
                         }
                     },
-                    onPinchEnd = {
-                        animateGridScaleToOne(
-                            from = if (gridPinchActive) livePinchScale else gridPinchAnim.value,
-                            stiffness = androidx.compose.animation.core.Spring.StiffnessMedium,
-                        )
-                    },
-                    onStep = { step ->
+                    onCommitStep = { step ->
                         val cur = latestGridSize
                         val next = (cur + step).coerceIn(0, LIBRARY_GRID_SIZES.lastIndex)
                         if (next != cur) {
                             haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.SegmentTick)
-                            if (!reducedMotion) {
-                                gridZooming = true
-                                gridZoomResetJob?.cancel()
-                                gridZoomResetJob = scrollTopScope.launch {
-                                    kotlinx.coroutines.delay(320L)
-                                    gridZooming = false
-                                }
-                                // Gentle GPU settle into the new grid density from the pinch direction.
-                                animateGridScaleToOne(
-                                    from = if (step > 0) 0.93f else 1.07f,
-                                    stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow,
-                                )
-                            } else {
-                                gridPinchActive = false
-                            }
                             gridSize = next
                             GalleryDlPreferences.setLibraryGridSize(context, next)
+                        }
+                    },
+                    onRelease = { finalProgress ->
+                        pinchActive = false
+                        val dir = if (finalProgress >= 0f) +1 else -1
+                        val cur = latestGridSize
+                        val next = (cur + dir).coerceIn(0, LIBRARY_GRID_SIZES.lastIndex)
+                        val shouldCommit = !reducedMotion && next != cur && kotlin.math.abs(finalProgress) >= 0.40f
+                        pinchSettleJob?.cancel()
+                        if (reducedMotion) {
+                            if (next != cur && kotlin.math.abs(finalProgress) >= 0.40f) {
+                                haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.SegmentTick)
+                                gridSize = next
+                                GalleryDlPreferences.setLibraryGridSize(context, next)
+                            }
+                            livePinchProgress = 0f
+                            pinchSettling = false
                         } else {
-                            // Hit min/max boundary: bounce back smoothly.
-                            animateGridScaleToOne(
-                                from = if (gridPinchActive) livePinchScale else gridPinchAnim.value,
-                                stiffness = androidx.compose.animation.core.Spring.StiffnessMedium,
-                            )
+                            pinchSettling = true
+                            pinchSettleJob = scrollTopScope.launch {
+                                try {
+                                    pinchAnim.snapTo(finalProgress)
+                                    val target = if (shouldCommit) dir.toFloat() else 0f
+                                    pinchAnim.animateTo(
+                                        target,
+                                        androidx.compose.animation.core.spring(
+                                            dampingRatio = androidx.compose.animation.core.Spring.DampingRatioNoBouncy,
+                                            stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow,
+                                        ),
+                                    )
+                                    if (shouldCommit) {
+                                        haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.SegmentTick)
+                                        gridSize = next
+                                        GalleryDlPreferences.setLibraryGridSize(context, next)
+                                    }
+                                } finally {
+                                    if (!pinchActive) {
+                                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                                            pinchAnim.snapTo(0f)
+                                        }
+                                        livePinchProgress = 0f
+                                        pinchSettling = false
+                                    }
+                                }
+                            }
                         }
                     },
                 ),
             ) {
                 // Full-width span so the header isn't squeezed into a single grid cell's own 1/3
                 // column — same instance, same fullHeaderContent(), as the list branch below.
-                // Counter-transforms the grid's GPU pinch scale so the header stays completely
-                // stationary while the tiles below zoom cohesively as one sheet.
+                // Track its exact position & height when idle; while pinching, both grids clip below
+                // frozenHeaderBottom and an unscaled stationary header renders cleanly on top.
                 item(key = "library_header", contentType = "header", span = { GridItemSpan(maxLineSpan) }) {
                     Box(
                         modifier = Modifier
-                            .onGloballyPositioned { headerTopInGrid = it.positionInParent().y }
-                            .graphicsLayer {
-                                val s = if (gridPinchActive) livePinchScale else gridPinchAnim.value
-                                if (s != 1f && s > 0.1f) {
-                                    val gridH = gridBounds?.height ?: 0f
-                                    val pivotPx = gridH * gridPinchPivotY
-                                    scaleX = 1f / s
-                                    scaleY = 1f / s
-                                    transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f)
-                                    translationY = (pivotPx - headerTopInGrid) * (s - 1f) / s
+                            .onGloballyPositioned { coords ->
+                                if (!pinchActive && !pinchSettling) {
+                                    headerTopInGrid = coords.positionInParent().y
+                                    headerHeightPx = coords.size.height
                                 }
+                            }
+                            // Hide the inline header copy while the stationary overlay is drawn on
+                            // top during pinch zoom, so scaled header chips can never bleed into
+                            // the first thumbnail.
+                            .graphicsLayer {
+                                alpha = if (isPinchMorphing && frozenHeaderBottom > 0f) 0f else 1f
                             },
                     ) {
                         fullHeaderContent()
@@ -1289,25 +1450,36 @@ fun DownloadsHistoryScreen(
                             .animateItem(
                                 fadeInSpec = null,
                                 fadeOutSpec = if (!reducedMotion && item.id in leavingIds) androidx.compose.animation.core.tween(220) else null,
-                                placementSpec = when {
-                                    reducedMotion -> null
-                                    leavingIds.isNotEmpty() -> androidx.compose.animation.core.tween(320, delayMillis = 120, easing = androidx.compose.animation.core.FastOutSlowInEasing)
-                                    gridZooming -> androidx.compose.animation.core.spring(
-                                        dampingRatio = androidx.compose.animation.core.Spring.DampingRatioNoBouncy,
-                                        stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow,
-                                    )
-                                    else -> null
-                                },
+                                placementSpec = if (!reducedMotion && leavingIds.isNotEmpty()) {
+                                    androidx.compose.animation.core.tween(320, delayMillis = 120, easing = androidx.compose.animation.core.FastOutSlowInEasing)
+                                } else null,
                             )
                             .smoothTileSize(tileHeight) { !reducedMotion && leavingIds.isNotEmpty() }
                             .onPlaced { tilePlace[0] = it; gridTilePlaces[item.id] = it }
-                            // Its item out in the viewer: an empty place.
+                            // Its item out in the viewer: an empty place. Also fades out smoothly
+                            // during a two-layer pinch cross-morph (while the header stays opaque).
                             .graphicsLayer {
                                 val p = arrive?.value ?: 1f
-                                alpha = if (com.comfort.app.ui.viewer.ViewerOrigin.hiddenCardId == item.id) 0f else p
+                                val fadeOut = if (morphTargetSize != null) {
+                                    val t = kotlin.math.abs(currentPinchProgress()).coerceIn(0f, 1f)
+                                    1f - (t * t * (3f - 2f * t))
+                                } else 1f
+                                alpha = if (com.comfort.app.ui.viewer.ViewerOrigin.hiddenCardId == item.id) 0f else p * fadeOut
                                 translationY = (1f - p) * LibraryViewSwitch.RISE_DP.dp.toPx()
                             },
                     )
+                }
+            }
+            // Stationary, unscaled, unclipped Library header overlay during an active pinch so the
+            // header never shifts, scales, clips on the right, or gets overlapped by scaling tiles.
+            if (isPinchMorphing && frozenHeaderBottom > 0f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .graphicsLayer { translationY = frozenHeaderTop }
+                        .background(MaterialTheme.colorScheme.background),
+                ) {
+                    renderHeader(true)
                 }
             }
             }
@@ -1640,8 +1812,7 @@ fun DownloadsHistoryScreen(
                         }
                     }
                 },
-                // The arch, as the Library's thumbnails are.
-                shape = thumbnailShape(),
+                shape = CircleShape,
                 modifier = Modifier.reportsFabInset("library_top"),
             ) {
                 Icon(Icons.Outlined.ArrowUpward, contentDescription = stringResource(R.string.scroll_to_top))

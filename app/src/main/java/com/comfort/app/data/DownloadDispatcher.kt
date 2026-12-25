@@ -387,8 +387,12 @@ object DownloadDispatcher {
             enqueueWork(context, id, trimmedUrl, checkShareDuplicate = checkShareDuplicate)
         }
         val now = System.currentTimeMillis()
-        val windowStart = scheduleDelayMillis(context).takeIf { it > 0 }?.let { now + it }
+        // An explicit "Start at…" replaces the schedule window (never maxOf the two), and when
+        // Random Start Times assigned a start time inside enqueueWork(), report that actual instant.
         val ownStart = scheduledAt?.takeIf { it > now }
+        val assignedStart = if (ownStart == null && !globallyPaused) dao.getById(id)?.scheduledAt?.takeIf { it > now } else null
+        val windowStart = if (ownStart == null && assignedStart == null) nextWindowOpenMillis(context, now) else null
+        val startsAt = ownStart ?: assignedStart ?: windowStart
         // A share link queued without its preview: which post it is, noted for later checks.
         ShareLinks.learnLater(context, trimmedUrl)
         // Saved for later (SavedLinks): it's on its way now.
@@ -402,7 +406,7 @@ object DownloadDispatcher {
                     EnqueueResult.Wait.TURN.takeIf { ahead >= GalleryDlPreferences.getEffectiveConcurrentDownloads(context) }
             }
         }
-        return EnqueueResult.Started(id, listOfNotNull(windowStart, ownStart).maxOrNull(), globallyPaused, waitsFor)
+        return EnqueueResult.Started(id, startsAt, globallyPaused, waitsFor)
     }
 
     /** (Re-)submits a WorkManager job for an existing download entry. gallery-dl's own download
@@ -477,10 +481,25 @@ object DownloadDispatcher {
     /** The status a download goes to when dispatched right now — what the Queue shows the moment a
      * Retry/Resume is tapped, before [enqueueWorkMany] has written it (DownloadsViewModel's pending
      * moves). Same three outcomes, in the same order, as [enqueueWorkMany]. */
-    fun predictedDispatchStatus(context: Context, forceImmediate: Boolean = false, userInitiated: Boolean = false): DownloadStatus = when {
-        !userInitiated && GalleryDlPreferences.isGloballyPaused(context) -> DownloadStatus.PAUSED
-        !forceImmediate && scheduleDelayMillis(context) > 0 -> DownloadStatus.SCHEDULED
-        else -> DownloadStatus.QUEUED
+    fun predictedDispatchStatus(
+        context: Context,
+        forceImmediate: Boolean = false,
+        userInitiated: Boolean = false,
+        scheduledAt: Long? = null,
+        status: DownloadStatus? = null,
+        url: String? = null,
+    ): DownloadStatus {
+        if (!userInitiated && GalleryDlPreferences.isGloballyPaused(context)) return DownloadStatus.PAUSED
+        if (forceImmediate) return DownloadStatus.QUEUED
+        val now = System.currentTimeMillis()
+        val clearStartAt = status != null && status in DispatchTiming.FINISHED_STATUSES
+        val activeStartAt = if (clearStartAt) null else scheduledAt
+        if (activeStartAt != null) {
+            return if (activeStartAt > now) DownloadStatus.SCHEDULED else DownloadStatus.QUEUED
+        }
+        if (scheduleDelayMillis(context, now) > 0) return DownloadStatus.SCHEDULED
+        if (url != null && RandomGaps.randomStartFor(context, url)) return DownloadStatus.SCHEDULED
+        return DownloadStatus.QUEUED
     }
 
     /** Submits WorkManager jobs for many downloads in one pass — what every dispatch goes through,
@@ -499,13 +518,25 @@ object DownloadDispatcher {
         dispatches: List<Dispatch>,
         userInitiated: Boolean = false,
         graceMillis: Long = 0L,
+        keepRunningJobs: Boolean = false,
     ): Set<String> {
         if (dispatches.isEmpty()) return emptySet()
         var cancelledJobs = 0
         val accepted = withDownloadLocks(dispatches.map { it.id }) {
             val db = AppDatabase.getDatabase(context)
             val dao = db.downloadDao()
-            val current = dispatches.associate { it.id to dao.getById(it.id) }
+            // Re-checked under the download locks so a job that transitioned to RUNNING right as
+            // the schedule alarm fired isn't cancelled mid-startForeground() and immediately
+            // replaced (overlapping SystemForegroundService stop/start race).
+            val activeDispatches = if (!keepRunningJobs) {
+                dispatches
+            } else {
+                val current = dispatches.associate { it.id to dao.getById(it.id) }
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    dispatches.filterNot { jobRunning(context, current[it.id]?.workRequestId) }
+                }
+            }
+            if (activeDispatches.isEmpty()) return@withDownloadLocks emptySet()
 
             // Every dispatch path funnels through here — retryDownload/retryAll/startNow/
             // resumeDownload used to call straight through to WorkManager regardless of this,
@@ -522,19 +553,6 @@ object DownloadDispatcher {
             // network drop, the schedule window) keep it going; anything else waits for Resume All.
             val globallyPaused = GalleryDlPreferences.isGloballyPaused(context)
 
-            // Cancel whatever job is already associated with each download first, under the same
-            // locks as the new submission below — closes the race where a second caller for the
-            // same id would otherwise interleave its own cancel+submit and end up running two
-            // WorkRequests for the same download concurrently. Only a download that can still have
-            // a live job: a failed, paused or cancelled one's job already ended, and the new job's
-            // REPLACE (below) covers its own unique name anyway.
-            cancelledJobs = cancelWorkManagerJobs(
-                context,
-                current.values.filterNotNull()
-                    .filter { it.status == DownloadStatus.RUNNING || it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.SCHEDULED }
-                    .map { it.workRequestId },
-            )
-
             // No network condition on the job: with one, WorkManager stopped a running download
             // the moment the connection blinked (a Wi-Fi hiccup), and it started over — extracting
             // again, and once downloading a whole song again (seen 2026-10-30). The worker itself
@@ -546,18 +564,26 @@ object DownloadDispatcher {
             // "Start now" bypass as the schedule delay for the same reason: jumping the queue means
             // skipping every reason this item would otherwise wait, not just one of them.
             val downloadDelay = GalleryDlPreferences.getEffectiveDownloadDelaySeconds(context) * 1000L
-            val windowDelay = scheduleDelayMillis(context)
             val now = System.currentTimeMillis()
+            val windowDelay = scheduleDelayMillis(context, now)
             val randomSites = RandomGaps.sites(context)
 
             val requests = mutableListOf<Pair<Dispatch, androidx.work.OneTimeWorkRequest>>()
             val pausedIds = mutableSetOf<String>()
+            val oldWorkIdsToCancel = mutableListOf<String?>()
             db.withTransaction {
-                for (dispatch in dispatches) {
+                for (dispatch in activeDispatches) {
                     // Re-read inside the transaction: a worker can still write a terminal status
                     // without taking these locks.
                     val row = dao.getById(dispatch.id) ?: continue
                     if (dispatch.expectedStatus != null && row.status !in dispatch.expectedStatus) continue
+                    // Only cancel old jobs for rows that actually passed expectedStatus and still
+                    // have an active status — and cancel them *after* this transaction persists the
+                    // new workRequestId, so the cancelled worker's requeueIfStillRunning() sees the
+                    // changed ID and cannot mutate status underneath this dispatch.
+                    if (row.status == DownloadStatus.RUNNING || row.status == DownloadStatus.QUEUED || row.status == DownloadStatus.SCHEDULED) {
+                        oldWorkIdsToCancel += row.workRequestId
+                    }
                     dispatch.moveToQueueEndAt?.let { dao.moveToQueueEnd(dispatch.id, it) }
                     if (globallyPaused && !userInitiated && row.status !in ACTIVE_STATUSES) {
                         dao.updateStatus(dispatch.id, DownloadStatus.PAUSED)
@@ -568,19 +594,24 @@ object DownloadDispatcher {
                     // its own gets a random one in the window (every site's with the switch on, else
                     // the chosen sites'), used like one set with "Start at…".
                     // One it already has is kept (a re-dispatch: the window's alarm, a repair), unless
-                    // it belonged to a run that's over (a retry gets a new one).
+                    // it belonged to a run that's over (any finished/failed/cancelled retry gets a
+                    // new random time, even if the old run had a manual Start at…) OR its random
+                    // time expired while the device was off and the window has since closed.
                     var startAt = row.scheduledAt
                     var status = row.status
                     if (!dispatch.forceImmediate && !row.forceStart && RandomGaps.randomStartFor(context, row.url, randomSites)) {
-                        val stale = startAt != null && status in DispatchTiming.FINISHED_STATUSES &&
-                            RandomGaps.isRandomStart(context, dispatch.id)
+                        val missedWindow = startAt != null &&
+                            RandomGaps.isRandomStart(context, dispatch.id) &&
+                            startAt <= now + graceMillis &&
+                            windowDelay > graceMillis
+                        val stale = startAt != null && (status in DispatchTiming.FINISHED_STATUSES || missedWindow)
                         if (startAt == null || stale) {
                             RandomGaps.randomStartInWindow(context, now)?.let { at ->
                                 dao.setScheduledAt(dispatch.id, at)
                                 RandomGaps.markRandomStart(context, dispatch.id)
                                 startAt = at
                                 // Its new time is for the run about to start, not a finished one.
-                                if (stale) status = DownloadStatus.QUEUED
+                                if (status in DispatchTiming.FINISHED_STATUSES) status = DownloadStatus.QUEUED
                             }
                         }
                     }
@@ -623,10 +654,13 @@ object DownloadDispatcher {
                     requests += dispatch to workRequest
                 }
             }
-            if (requests.isEmpty()) return@withDownloadLocks pausedIds
-            scheduleWindowAlarm(context)
-            scheduleStartAtAlarm(context)
-            syncQueueWatchdog(context)
+            if (oldWorkIdsToCancel.isNotEmpty()) {
+                cancelledJobs = cancelWorkManagerJobs(context, oldWorkIdsToCancel)
+            }
+            if (requests.isEmpty()) {
+                if (pausedIds.isNotEmpty()) syncScheduleAlarmsAndWatchdog(context)
+                return@withDownloadLocks pausedIds
+            }
 
             // One job per download, not a slot in a chain. Downloads used to be appended round-robin
             // to one WorkManager chain per concurrency slot ("gallery_dl_queue_N"), which ran each
@@ -638,13 +672,15 @@ object DownloadDispatcher {
             // cancelWorkManagerJob). DownloadWorker's DownloadConcurrencyGate already enforces both
             // the concurrency limit and queue order (including "Up next") for every worker that
             // reaches it, so every queued download now simply waits there for the next free slot.
-            // REPLACE only ever replaces this same download's own previous job. Submitted while still
-            // holding the locks, so the queue repair never sees a row whose job isn't there yet.
+            // One consistent unique work name per download ID so REPLACE always deduplicates
+            // forced vs normal dispatches. Submitted while still holding the locks, and alarms +
+            // watchdog are synced afterward so they never observe half-submitted workRequestIds.
             val workManager = WorkManager.getInstance(context)
             awaitOperations(requests.map { (dispatch, workRequest) ->
-                val uniqueName = if (dispatch.forceImmediate) "gallery_dl_now_${dispatch.id}" else "gallery_dl_download_${dispatch.id}"
+                val uniqueName = "gallery_dl_download_${dispatch.id}"
                 workManager.enqueueUniqueWork(uniqueName, ExistingWorkPolicy.REPLACE, workRequest)
             })
+            syncScheduleAlarmsAndWatchdog(context)
             requests.map { it.first.id }.toSet()
         }
         // Once for the whole batch: picks up any download that lost its job to the cancels above.
@@ -735,6 +771,7 @@ object DownloadDispatcher {
                         // closed schedule window again (asked for: Up next, Pause, Resume went
                         // straight on downloading). The paused card's own "Up next" skips it.
                         dao.clearForceStart(it.id)
+                        RandomGaps.unmarkRandomStart(context, it.id)
                     }
             }
             paused.forEach { entity ->
@@ -756,6 +793,7 @@ object DownloadDispatcher {
         // Once for the whole batch, so a burst of pauses consolidates into a single repair pass
         // instead of thrashing.
         if (cancelled > 0) requestQueueRepair(context)
+        if (paused.isNotEmpty()) syncScheduleAlarmsAndWatchdog(context)
         return paused
     }
 
@@ -810,6 +848,7 @@ object DownloadDispatcher {
             cancelled to stopped.map { it.id }.toSet()
         }
         if (cancelled > 0) requestQueueRepair(context)
+        if (stoppedIds.isNotEmpty()) syncScheduleAlarmsAndWatchdog(context)
         return stoppedIds
     }
 
@@ -923,8 +962,10 @@ object DownloadDispatcher {
             dao.clearDownloadedFileRecords(id)
             dao.clearSavedFiles(id)
             dao.delete(id)
+            RandomGaps.unmarkRandomStart(context, id)
             forgetLock(id)
         }
+        syncScheduleAlarmsAndWatchdog(context)
     }
 
     /** Re-submits every not-yet-started download's WorkManager job so it recomputes its delay
@@ -942,18 +983,49 @@ object DownloadDispatcher {
      * the setting changed, so they're picked again (or not at all) by the next dispatch. */
     suspend fun clearRandomStarts(context: Context) {
         val dao = AppDatabase.getDatabase(context).downloadDao()
-        RandomGaps.takeRandomStarts(context).forEach { id ->
-            val row = dao.getById(id) ?: return@forEach
-            when (row.status) {
-                DownloadStatus.FINISHED, DownloadStatus.SAVED, DownloadStatus.DELETED, DownloadStatus.CANCELLED -> Unit
-                // Its run is under way with this time: keep it marked as random, as it was.
-                DownloadStatus.RUNNING -> RandomGaps.markRandomStart(context, id)
-                // Waiting, and paused or failed ones too: left with the time but not the mark, a
-                // paused one read as a "Start at…" the user picked once resumed, so it started
-                // outside the window and outside the one-at-a-time pacing.
-                else -> dao.clearScheduledAt(id)
+        RandomGaps.allRandomStarts(context).forEach { id ->
+            withDownloadLock(id) {
+                val row = dao.getById(id)
+                when (row?.status) {
+                    null, DownloadStatus.FINISHED, DownloadStatus.SAVED, DownloadStatus.DELETED, DownloadStatus.CANCELLED -> {
+                        RandomGaps.unmarkRandomStart(context, id)
+                    }
+                    // Its run is under way with this time: keep it marked as random, as it was.
+                    DownloadStatus.RUNNING -> Unit
+                    // Waiting, and paused or failed ones too: clear scheduledAt first so a process
+                    // kill mid-loop can never leave an unmarked scheduledAt as a permanent manual override.
+                    else -> {
+                        dao.clearScheduledAt(id)
+                        RandomGaps.unmarkRandomStart(context, id)
+                    }
+                }
             }
         }
+    }
+
+    /** Dispatches only SCHEDULED rows that are actually due now (within [graceMillis]) — or whose
+     * random start time expired after the window closed (so [enqueueWorkMany] re-rolls them into
+     * the next window without spinning up workers outside the window). Leaves future SCHEDULED
+     * rows and healthy QUEUED rows untouched, preventing O(N²) churn on alarm/watchdog wakes. */
+    suspend fun dispatchDueScheduledDownloads(
+        context: Context,
+        graceMillis: Long = DispatchTiming.EARLY_WAKE_GRACE_MS,
+    ) {
+        val dao = AppDatabase.getDatabase(context).downloadDao()
+        val now = System.currentTimeMillis()
+        val windowOpen = scheduleDelayMillis(context, now) <= graceMillis
+        val due = dao.getQueuedOnce().filter { row ->
+            if (row.status != DownloadStatus.SCHEDULED) return@filter false
+            val at = row.scheduledAt
+            if (at == null) windowOpen else at <= now + graceMillis
+        }
+        if (due.isEmpty()) return
+        enqueueWorkMany(
+            context,
+            due.map { Dispatch(it.id, it.url, it.forceStart, setOf(DownloadStatus.SCHEDULED)) },
+            graceMillis = graceMillis,
+            keepRunningJobs = true,
+        )
     }
 
     /** [keepRunningJobs]: leave alone a download whose job is already running (the Schedule's
@@ -973,10 +1045,13 @@ object DownloadDispatcher {
         // forceStart: a download the user jumped with "Up next" must keep that override (same as
         // repairIfJobDead) instead of going back to waiting on a closed schedule window.
         val waiting = setOf(DownloadStatus.QUEUED, DownloadStatus.SCHEDULED)
-        val rows = dao.getQueuedOnce().let { rows ->
-            if (!keepRunningJobs) rows else rows.filterNot { jobRunning(context, it.workRequestId) }
-        }
-        enqueueWorkMany(context, rows.map { Dispatch(it.id, it.url, it.forceStart, waiting) }, graceMillis = graceMillis)
+        val rows = dao.getQueuedOnce()
+        enqueueWorkMany(
+            context,
+            rows.map { Dispatch(it.id, it.url, it.forceStart, waiting) },
+            graceMillis = graceMillis,
+            keepRunningJobs = keepRunningJobs,
+        )
     }
 
     /** Kills and immediately re-submits every currently RUNNING download's WorkManager job —
@@ -1010,7 +1085,9 @@ object DownloadDispatcher {
             cancelQueueWatchdog(context)
             return
         }
-        val request = PeriodicWorkRequestBuilder<QueueWatchdogWorker>(15, TimeUnit.MINUTES).build()
+        val request = PeriodicWorkRequestBuilder<QueueWatchdogWorker>(15, TimeUnit.MINUTES)
+            .setInitialDelay(15, TimeUnit.MINUTES)
+            .build()
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(
             QUEUE_WATCHDOG_WORK_NAME,
             ExistingPeriodicWorkPolicy.KEEP,
@@ -1074,6 +1151,7 @@ object DownloadDispatcher {
         val entity = dao.getById(id) ?: return
         val order = -(System.currentTimeMillis() / 1000L).toInt()
         dao.setForceStart(id, order)
+        RandomGaps.unmarkRandomStart(context, id)
         enqueueWork(context, id, entity.url, forceImmediate = true, userInitiated = true)
         makeRoomFor(context, id, order)
         repairOrphanedQueue(context)
@@ -1084,20 +1162,48 @@ object DownloadDispatcher {
      * Start now for this download (see [DownloadEntity.scheduledAt]); a paused one is sent back to
      * wait for it, and a running one is paused first, keeping what it has downloaded. An explicit
      * request for this download, so it ends a Pause All, like Resume. */
-    suspend fun scheduleAt(context: Context, id: String, at: Long?) {
-        val dao = AppDatabase.getDatabase(context).downloadDao()
-        val entity = dao.getById(id) ?: return
-        // A running one stops first, the way Pause stops it: its staging folder stays, so at its
-        // time it picks up where it left off. No "Paused" notification: it's waiting, not paused.
-        if (entity.status == DownloadStatus.RUNNING) pauseDownloads(context, listOf(id), notify = false)
-        // The user's own time now, not a random one.
-        RandomGaps.unmarkRandomStart(context, id)
-        dao.setScheduledAt(id, at)
-        enqueueWork(
-            context, id, entity.url, userInitiated = true,
-            expectedStatus = setOf(DownloadStatus.QUEUED, DownloadStatus.SCHEDULED, DownloadStatus.PAUSED),
-        )
-        repairOrphanedQueue(context)
+    suspend fun scheduleAt(context: Context, id: String, at: Long?) =
+        scheduleAt(context, listOf(id), at)
+
+    /** Batched, lock-protected [scheduleAt] for one or many downloads (avoids TOCTOU races when a
+     * QUEUED item starts RUNNING mid-call, and runs a single dispatch + queue repair pass instead
+     * of O(N²) repairs across bulk selections). */
+    suspend fun scheduleAt(context: Context, ids: List<String>, at: Long?) {
+        if (ids.isEmpty()) return
+        val allowed = setOf(DownloadStatus.QUEUED, DownloadStatus.SCHEDULED, DownloadStatus.PAUSED)
+        val dispatches = withDownloadLocks(ids) {
+            val db = AppDatabase.getDatabase(context)
+            val dao = db.downloadDao()
+            val runningWorkIdsToCancel = mutableListOf<String?>()
+            val result = mutableListOf<Dispatch>()
+            db.withTransaction {
+                for (id in ids) {
+                    val live = dao.getById(id) ?: continue
+                    if (live.status == DownloadStatus.RUNNING) {
+                        if (dao.updateStatusIfIn(live.id, DownloadStatus.PAUSED, listOf(DownloadStatus.RUNNING)) > 0) {
+                            dao.resetSpeed(live.id)
+                            dao.clearForceStart(live.id)
+                            DownloadNotifications.cancel(context, live.id)
+                            runningWorkIdsToCancel += live.workRequestId
+                        }
+                    } else if (live.status !in allowed) {
+                        continue
+                    }
+                    // The user's own time now, not a random one.
+                    RandomGaps.unmarkRandomStart(context, live.id)
+                    dao.setScheduledAt(live.id, at)
+                    result += Dispatch(live.id, live.url, expectedStatus = allowed)
+                }
+            }
+            if (runningWorkIdsToCancel.isNotEmpty()) {
+                cancelWorkManagerJobs(context, runningWorkIdsToCancel)
+            }
+            result
+        }
+        if (dispatches.isNotEmpty()) {
+            enqueueWorkMany(context, dispatches, userInitiated = true)
+            repairOrphanedQueue(context)
+        }
     }
 
     /** Frees a slot for [id] when all of them are taken — see [startNow]. Waits until its worker
@@ -1129,12 +1235,19 @@ object DownloadDispatcher {
      * much more clearly as "are we still inside the window" than "is the delay zero." */
     fun isWithinScheduleWindow(context: Context): Boolean = scheduleDelayMillis(context) == 0L
 
-    /** Millis until the configured download window next opens, or 0 if downloads are allowed right now. */
-    fun scheduleDelayMillis(context: Context): Long {
-        if (!GalleryDlPreferences.isScheduleEnabled(context)) return 0L
+    /** Exact epoch millis when the configured download window next opens, or null if open right now. */
+    fun nextWindowOpenMillis(context: Context, nowMs: Long = System.currentTimeMillis()): Long? {
+        if (!GalleryDlPreferences.isScheduleEnabled(context)) return null
         val startMin = GalleryDlPreferences.getScheduleStartMinutes(context).coerceIn(0, 1439)
         val endMin = GalleryDlPreferences.getScheduleEndMinutes(context).coerceIn(0, 1439)
-        return DispatchTiming.windowDelayMillis(startMin, endMin, Calendar.getInstance())
+        val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
+        return DispatchTiming.nextWindowOpenMillis(startMin, endMin, cal)
+    }
+
+    /** Millis until the configured download window next opens, or 0 if downloads are allowed right now. */
+    fun scheduleDelayMillis(context: Context, nowMs: Long = System.currentTimeMillis()): Long {
+        val openAt = nextWindowOpenMillis(context, nowMs) ?: return 0L
+        return (openAt - nowMs).coerceAtLeast(1L)
     }
 
     private const val SCHEDULE_ALARM_REQUEST_CODE = 1001
@@ -1194,6 +1307,14 @@ object DownloadDispatcher {
         }
     }
 
+    /** Syncs both schedule wake alarms and the periodic queue watchdog with current DB state,
+     * cancelling them when no waiting/active downloads remain so the phone isn't woken needlessly. */
+    suspend fun syncScheduleAlarmsAndWatchdog(context: Context) {
+        runCatching { scheduleWindowAlarm(context) }
+        runCatching { scheduleStartAtAlarm(context) }
+        runCatching { syncQueueWatchdog(context) }
+    }
+
     /** (Re)arms — or cancels — the exact-alarm backstop for the Schedule window, ported from
      * YTDLnis's own "Use alarm for scheduling" toggle. WorkManager's setInitialDelay() is a plain
      * countdown with no concept of an absolute wake time; Doze/App Standby can defer a
@@ -1201,7 +1322,7 @@ object DownloadDispatcher {
      * schedule to whenever the OS next lets the app wake for maintenance. Uses
      * setExactAndAllowWhileIdle() when Alarms & reminders is granted (falling back to
      * setAndAllowWhileIdle() otherwise) so ScheduleAlarmReceiver wakes the device on time. */
-    fun scheduleWindowAlarm(context: Context) {
+    suspend fun scheduleWindowAlarm(context: Context) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val pendingIntent = PendingIntent.getBroadcast(
             context, SCHEDULE_ALARM_REQUEST_CODE,
@@ -1212,14 +1333,21 @@ object DownloadDispatcher {
             runCatching { alarmManager.cancel(pendingIntent) }
             return
         }
-        val delayMillis = scheduleDelayMillis(context)
-        if (delayMillis <= 0L) {
-            // Already inside the window (or nothing configured) — nothing to wake up for.
+        val hasWaiting = runCatching { AppDatabase.getDatabase(context).downloadDao().hasWindowScheduled() }.getOrDefault(false)
+        if (!hasWaiting) {
+            runCatching { alarmManager.cancel(pendingIntent) }
+            return
+        }
+        val now = System.currentTimeMillis()
+        val openAt = nextWindowOpenMillis(context, now)
+        if (openAt == null || openAt - now <= DispatchTiming.EARLY_WAKE_GRACE_MS) {
+            // Already inside the window (or within the early-wake grace window where due items
+            // were already dispatched) — don't arm a duplicate alarm seconds from now.
             runCatching { alarmManager.cancel(pendingIntent) }
             return
         }
         runCatching {
-            scheduleWakeAlarm(context, alarmManager, System.currentTimeMillis() + delayMillis, pendingIntent)
+            scheduleWakeAlarm(context, alarmManager, openAt, pendingIntent)
         }.onFailure { e ->
             android.util.Log.w("DownloadDispatcher", "Failed to schedule window alarm", e)
         }

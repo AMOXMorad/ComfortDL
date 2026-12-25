@@ -773,8 +773,8 @@ fun MainScreen(
                                 while (true) awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial).changes.forEach { it.consume() }
                             }
                         }
-                        .background(MaterialTheme.colorScheme.background)
                         .predictiveBackBehind(tabBack, active = true)
+                        .background(MaterialTheme.colorScheme.background)
                 } else {
                     // Kept but not shown: laid out and drawn, invisible and underneath Home, so
                     // showing it is only a change of its layer's alpha. Left unplaced (as it was),
@@ -812,7 +812,14 @@ fun MainScreen(
                         // while the page faded in, hiding Home under a blank screen for ~9 frames
                         // (a flicker on every tap of Library or Settings, recorded on the phone).
                         .predictiveBackReveal(tabBack)
-                        .pageBackground(pageColor) { outgoingTab != null || (!inSwipe && (backTab != null || tabBack.revealing)) }
+                        .pageBackground(pageColor) {
+                            outgoingTab != null ||
+                                tabBack.revealing ||
+                                queueBack.revealing ||
+                                browserBackState?.revealing == true ||
+                                BackBackdrop.dim > 0f ||
+                                (!inSwipe && backTab != null)
+                        }
                         .then(if (hidden) Modifier.clearAndSetSemantics {} else Modifier)
                 }
             ) {

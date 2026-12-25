@@ -53,8 +53,11 @@ import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
@@ -273,6 +276,7 @@ internal fun StoppedRow(
     val hasThumbnail = !item.thumbnailPath.isNullOrBlank()
     val context = LocalContext.current
     val clipboard = LocalClipboard.current
+    val snackbars = LocalAppSnackbars.current
     val scope = rememberCoroutineScope()
 
     Box {
@@ -422,9 +426,12 @@ internal fun StoppedRow(
                                 onClick = {
                                     menuExpanded = false
                                     scope.launch {
-                                        clipboard.setClipEntry(androidx.compose.ui.platform.ClipEntry(ClipData.newPlainText(context.getString(R.string.download_link), com.comfort.app.data.LinkCleaner.cleanIfOn(context, item.url))))
-                                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                                            Toast.makeText(context, context.getString(R.string.link_copied), Toast.LENGTH_SHORT).show()
+                                        val copied = runCatching {
+                                            clipboard.setClipEntry(androidx.compose.ui.platform.ClipEntry(ClipData.newPlainText(context.getString(R.string.download_link), com.comfort.app.data.LinkCleaner.cleanIfOn(context, item.url))))
+                                        }.isSuccess
+                                        if (copied) {
+                                            val msg = context.getString(R.string.link_copied)
+                                            snackbars.showEvent("link_copied") { snackbars.show(msg) }
                                         }
                                     }
                                 },
@@ -596,17 +603,49 @@ fun QueueItemCard(
                             DownloadStatus.FINISHED, DownloadStatus.SAVED -> stringResource(R.string.succeeded)
                             DownloadStatus.DELETED -> stringResource(R.string.deleted)
                         }
-                        Text(
-                            text = statusText,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = when (item.status) {
-                                DownloadStatus.ERRORED -> MaterialTheme.colorScheme.error
-                                DownloadStatus.RUNNING -> MaterialTheme.colorScheme.primary
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        if (item.status == DownloadStatus.ERRORED) {
+                            val ts = item.erroredAt ?: item.dateAdded
+                            val config = androidx.compose.ui.platform.LocalConfiguration.current
+                            val nowDay by produceState(currentCalendarDayKey()) {
+                                while (true) {
+                                    kotlinx.coroutines.delay(60_000L)
+                                    value = currentCalendarDayKey()
+                                }
                             }
-                        )
+                            val is24Hour = android.text.format.DateFormat.is24HourFormat(context)
+                            val formattedTime = remember(ts, nowDay, config, is24Hour) {
+                                if (ts > 0L) formatErroredTimestamp(context, ts) else null
+                            }
+                            val errorColor = MaterialTheme.colorScheme.error
+                            val mutedColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            Text(
+                                text = buildAnnotatedString {
+                                    withStyle(SpanStyle(color = errorColor)) {
+                                        append(statusText)
+                                    }
+                                    if (formattedTime != null) {
+                                        withStyle(SpanStyle(color = mutedColor)) {
+                                            append(" · ")
+                                            append(formattedTime)
+                                        }
+                                    }
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        } else {
+                            Text(
+                                text = statusText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = when (item.status) {
+                                    DownloadStatus.RUNNING -> MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -909,7 +948,10 @@ fun QueueItemCard(
                         value = System.currentTimeMillis()
                     }
                 }
-                val parts = remember(now, item.scheduledAt) {
+                val scheduleEnabled = com.comfort.app.data.GalleryDlPreferences.isScheduleEnabled(context)
+                val scheduleStartMin = com.comfort.app.data.GalleryDlPreferences.getScheduleStartMinutes(context)
+                val scheduleEndMin = com.comfort.app.data.GalleryDlPreferences.getScheduleEndMinutes(context)
+                val parts = remember(now, item.scheduledAt, scheduleEnabled, scheduleStartMin, scheduleEndMin) {
                     val random = item.scheduledAt != null && com.comfort.app.data.RandomGaps.isRandomStart(context, item.id)
                     scheduleParts(context, item.scheduledAt, random, now)
                 }
@@ -1202,6 +1244,7 @@ internal fun QueueLink(
     if (url.isBlank()) return
     val context = LocalContext.current
     val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val snackbars = LocalAppSnackbars.current
     val shortLink = remember(url) { shortQueueLink(url) }
     // [modifier] places it in the card; the link itself, and its pressed shape, only as wide as
     // the link (it spanned the card's width, asked to fit the link).
@@ -1221,10 +1264,15 @@ internal fun QueueLink(
                 onLongClick = onLongClick@{
                     if (selecting()) { onSelectionTap(); return@onLongClick }
                     haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
-                    (context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager)
-                        ?.setPrimaryClip(ClipData.newPlainText(context.getString(R.string.download_link), com.comfort.app.data.LinkCleaner.cleanIfOn(context, url)))
-                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                        Toast.makeText(context, context.getString(R.string.link_copied), Toast.LENGTH_SHORT).show()
+                    val copied = runCatching {
+                        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                            ?: return@runCatching false
+                        cm.setPrimaryClip(ClipData.newPlainText(context.getString(R.string.download_link), com.comfort.app.data.LinkCleaner.cleanIfOn(context, url)))
+                        true
+                    }.getOrDefault(false)
+                    if (copied) {
+                        val msg = context.getString(R.string.link_copied)
+                        snackbars.showEvent("link_copied") { snackbars.show(msg) }
                     }
                 },
             ))
@@ -1280,6 +1328,50 @@ internal fun computeRunningCardProgress(
 /** [url] without the scheme, "www." and the share-tracking parameters ("?si=", "?igsh=", "utm_..."),
  * but keeping the ones that say what it is: a YouTube link's video ID lives in "?v=", and cutting
  * the whole query showed every one of them as just "youtube.com/watch". */
+internal fun currentCalendarDayKey(nowMs: Long = System.currentTimeMillis()): Int {
+    val c = java.util.Calendar.getInstance().apply { timeInMillis = nowMs }
+    return c.get(java.util.Calendar.YEAR) * 1000 + c.get(java.util.Calendar.DAY_OF_YEAR)
+}
+
+internal fun formatErroredTimestamp(
+    context: android.content.Context,
+    timestampMs: Long,
+    nowMs: Long = System.currentTimeMillis(),
+): String {
+    val target = java.util.Calendar.getInstance().apply { timeInMillis = timestampMs }
+    val now = java.util.Calendar.getInstance().apply { timeInMillis = nowMs }
+    val yesterday = (now.clone() as java.util.Calendar).apply { add(java.util.Calendar.DAY_OF_YEAR, -1) }
+    val targetYear = target.get(java.util.Calendar.YEAR)
+    val targetDay = target.get(java.util.Calendar.DAY_OF_YEAR)
+    if (targetYear == now.get(java.util.Calendar.YEAR) && targetDay == now.get(java.util.Calendar.DAY_OF_YEAR)) {
+        return android.text.format.DateUtils.formatDateTime(
+            context,
+            timestampMs,
+            android.text.format.DateUtils.FORMAT_SHOW_TIME,
+        )
+    }
+    if (targetYear == yesterday.get(java.util.Calendar.YEAR) && targetDay == yesterday.get(java.util.Calendar.DAY_OF_YEAR)) {
+        val yesterdayLabel = android.text.format.DateUtils.getRelativeTimeSpanString(
+            nowMs - android.text.format.DateUtils.DAY_IN_MILLIS,
+            nowMs,
+            android.text.format.DateUtils.DAY_IN_MILLIS,
+        ).toString()
+        val time = android.text.format.DateUtils.formatDateTime(
+            context,
+            timestampMs,
+            android.text.format.DateUtils.FORMAT_SHOW_TIME,
+        )
+        return "$yesterdayLabel, $time"
+    }
+    return android.text.format.DateUtils.formatDateTime(
+        context,
+        timestampMs,
+        android.text.format.DateUtils.FORMAT_SHOW_DATE or
+            android.text.format.DateUtils.FORMAT_ABBREV_MONTH or
+            android.text.format.DateUtils.FORMAT_SHOW_TIME,
+    )
+}
+
 internal fun shortQueueLink(url: String): String {
     val base = url.substringAfter("://").removePrefix("www.").substringBefore('#')
     val path = base.substringBefore('?').trimEnd('/')

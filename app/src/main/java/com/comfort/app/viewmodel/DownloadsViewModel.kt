@@ -378,7 +378,13 @@ class DownloadsViewModel(application: Application) : AndroidViewModel(applicatio
                 // window, same as DownloadDispatcher.repairIfJobDead treats it.
                 val paused = held.filter { it.status == DownloadStatus.PAUSED }
                 val predicted = paused.associate { entity ->
-                    entity.id to DownloadDispatcher.predictedDispatchStatus(context, forceImmediate = entity.forceStart)
+                    entity.id to DownloadDispatcher.predictedDispatchStatus(
+                        context,
+                        forceImmediate = entity.forceStart,
+                        scheduledAt = entity.scheduledAt,
+                        status = entity.status,
+                        url = entity.url,
+                    )
                 }
                 val directRun = immediateRunIds(
                     candidates = paused.filter { predicted[it.id] == DownloadStatus.QUEUED },
@@ -628,7 +634,7 @@ class DownloadsViewModel(application: Application) : AndroidViewModel(applicatio
         }
         val order = rows.map { it.id }
         viewModelScope.launch {
-            for (id in order + (ids - order.toSet())) DownloadDispatcher.scheduleAt(getApplication(), id, at)
+            DownloadDispatcher.scheduleAt(getApplication(), order + (ids - order.toSet()), at)
         }
     }
 
@@ -659,7 +665,14 @@ class DownloadsViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
         val predicted = rows.zip(dispatches).associate { (entity, dispatch) ->
-            entity.id to DownloadDispatcher.predictedDispatchStatus(context, forceImmediate = dispatch.forceImmediate, userInitiated = userInitiated)
+            entity.id to DownloadDispatcher.predictedDispatchStatus(
+                context,
+                forceImmediate = dispatch.forceImmediate,
+                userInitiated = userInitiated,
+                scheduledAt = entity.scheduledAt,
+                status = entity.status,
+                url = entity.url,
+            )
         }
         val directRun = immediateRunIds(
             candidates = rows.filter { predicted[it.id] == DownloadStatus.QUEUED },
